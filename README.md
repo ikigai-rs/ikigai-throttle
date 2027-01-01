@@ -18,21 +18,20 @@ composable everywhere.
 | overlay | what it does |
 | --- | --- |
 | **`RateLimit`** | Refuse resolutions over a per-URI-prefix rate with `RetryAfter`, the time until the window opens (external politeness — a published rate you must not exceed). |
-| **`Retry`** | Re-issue with capped exponential full jitter and an overall time limit, honoring a *retry-after* minimum, up to N attempts and within the run's retry budget — but only for an *idempotent* verb, or a `Sink` whose contract declares a resend safe (a `Sink` is never blindly re-sent). |
+| **`Retry`** | Re-issue with capped exponential full jitter and an overall time limit, honoring a *retry-after* minimum, up to N attempts and within the run's retry budget when the action allows a resend. |
 | **`CircuitBreaker`** | Count consecutive transient failures per target; **trip open** after a threshold and **fail fast** with `RetryAfter` for the cooldown left (without touching the dependency), then **half-open** and probe to recover. |
-| **`Failover`** | Try an ordered list `[primary, backup, …]`, advancing on a transient or retry-after failure of an idempotent verb. |
+| **`Failover`** | Try an ordered list `[primary, backup, …]`, advancing on a transient or retry-after failure when the action allows a resend. |
 | **`Timeout`** | Bound an invocation; if the budget elapses, drop the work and return a transient timeout. |
 | **`Throttle`** | Cap *concurrency* per prefix and **park** the excess until a slot frees (backpressure, never an error) — Nygard's Bulkhead. |
 
 Three things every re-issuing overlay reads, all from core (none of them is a table
 of this crate's):
 
-- **the verb** — `Verb::is_idempotent`: Source / Exists / Meta / Delete are
-  idempotent, so `Retry` and `Failover` may re-issue them; a non-idempotent `Sink` is
-  never blindly re-sent. `Retry` re-sends a `Sink` only when its contract's
-  `ActionSpec::resend` says so: `resend_safe()`, or `resend_safe_with_key(key)` with
-  that declared input given a non-blank value (inline, or captured from the target
-  for a binding input). `Failover` never moves a `Sink` to another target;
+- **the action** — `Description::may_resend` honors the action's declaration.
+  By default, Source, Exists, Meta and Delete allow a repeat. Sink requires
+  `resend_safe()` or `resend_safe_with_key(key)`. An action marked
+  `resend_unsafe()` always stops after the first failure, even for a Delete
+  that takes the next item from a queue.
 - **the failure's class** — `Error::class()`, which says who may repeat a failure
   and when:
 
@@ -76,10 +75,10 @@ advancing that same source in tests. `with_jitter`
 accepts a custom sampler; `FullJitter::seeded` gives a repeatable sequence for
 simulations. Jitter is for scheduling, not security.
 
-**Resend safety** comes from core 0.3.4's `ActionSpec::resend` (ledger #3381): a
-`Sink` that declares nothing, names a key it does not declare as an input, or
-arrives without its key's value is returned on its first failure, even when a
-caller adds an arbitrary key argument.
+**Keyed resends** require a non-blank value for the declared key input, inline
+or captured from the target. Retry reuses the original invocation. Failover
+checks that the backup's contract and route supply the same key value before
+advancing. Two routes can capture different values from the same target.
 
 ### The final failure
 

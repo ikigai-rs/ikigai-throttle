@@ -168,7 +168,7 @@ fn failover_tries_each_candidate_once_in_order_and_returns_the_last_error() {
             Err(Error::Unavailable("candidate 0".into()))
         );
         assert_eq!(*order.lock().unwrap(), [0]);
-        // Delete is explicitly documented as idempotent in core and this crate.
+        // An undeclared Delete keeps the default resend behavior.
         order.lock().unwrap().clear();
         assert_eq!(
             issue(&kernel, "urn:dep", Verb::Delete, body),
