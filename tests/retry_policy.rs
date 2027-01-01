@@ -107,9 +107,9 @@ impl Fixture {
             },
         )
     }
-    /// A Sink at `target` (an `Exact` IRI or a template) that fails `failures` times,
+    /// An action at `target` (an `Exact` IRI or a template) that fails `failures` times,
     /// under `contract`'s declared resend safety.
-    fn sink(
+    fn action(
         &self,
         target: impl ikigai_core::Grammar + 'static,
         failures: u32,
@@ -416,6 +416,37 @@ fn an_initial_delay_above_the_maximum_is_clamped() {
     assert_eq!(f.waits(), [ms(5)]);
 }
 
+#[test]
+fn delete_after_a_lost_answer_obeys_resend_safety() {
+    for body in [false, true] {
+        for unsafe_delete in [true, false] {
+            let f = Fixture::new();
+            let delete = ActionSpec::new(Verb::Delete);
+            let action = if unsafe_delete {
+                delete.resend_unsafe()
+            } else {
+                delete
+            };
+            // The first call took a tuple but lost its answer. A second would take another.
+            let kernel = f.kernel(f.action(Exact::new("urn:dep"), 1, action));
+            let req = request(Verb::Delete);
+            let result = if body {
+                block_on(kernel.issue_body(req, &Capability::root())).map(|_| ())
+            } else {
+                block_on(kernel.issue(req, &Capability::root())).map(|_| ())
+            };
+            if unsafe_delete {
+                assert_eq!(f.calls(), 1);
+                assert_eq!(result, Err(down()));
+                assert!(f.waits().is_empty());
+            } else {
+                assert_eq!(result, Ok(()));
+                assert_eq!(f.calls(), 2);
+            }
+        }
+    }
+}
+
 fn keyed_sink() -> ActionSpec {
     ActionSpec::new(Verb::Sink)
         .input(ArgSpec::new("key").optional())
@@ -433,7 +464,7 @@ fn sink(kernel: &Kernel, key: Option<&[u8]>) -> Result<(), Error> {
 #[test]
 fn a_sink_declared_safe_under_a_key_is_repeated_when_the_call_carries_it() {
     let f = Fixture::new();
-    let kernel = f.kernel(f.sink(Exact::new("urn:dep"), 2, keyed_sink()));
+    let kernel = f.kernel(f.action(Exact::new("urn:dep"), 2, keyed_sink()));
     assert!(sink(&kernel, Some(b"order-7")).is_ok());
     assert_eq!(
         f.calls(),
@@ -447,7 +478,7 @@ fn a_sink_declared_safe_under_a_key_is_repeated_when_the_call_carries_it() {
 fn a_keyed_sink_without_its_key_is_never_repeated() {
     for key in [None, Some(&b""[..]), Some(&b"  "[..])] {
         let f = Fixture::new();
-        let kernel = f.kernel(f.sink(Exact::new("urn:dep"), 2, keyed_sink()));
+        let kernel = f.kernel(f.action(Exact::new("urn:dep"), 2, keyed_sink()));
         assert_eq!(sink(&kernel, key).unwrap_err(), down(), "key {key:?}");
         assert_eq!(f.calls(), 1, "key {key:?}");
         assert!(f.waits().is_empty());
@@ -457,7 +488,7 @@ fn a_keyed_sink_without_its_key_is_never_repeated() {
 #[test]
 fn a_sink_declared_safe_outright_is_repeated() {
     let f = Fixture::new();
-    let kernel = f.kernel(f.sink(
+    let kernel = f.kernel(f.action(
         Exact::new("urn:dep"),
         2,
         ActionSpec::new(Verb::Sink).resend_safe(),
@@ -469,7 +500,7 @@ fn a_sink_declared_safe_outright_is_repeated() {
 #[test]
 fn a_sink_that_declares_nothing_is_never_repeated() {
     let f = Fixture::new();
-    let kernel = f.kernel(f.sink(Exact::new("urn:dep"), 2, ActionSpec::new(Verb::Sink)));
+    let kernel = f.kernel(f.action(Exact::new("urn:dep"), 2, ActionSpec::new(Verb::Sink)));
     assert_eq!(sink(&kernel, Some(b"order-7")).unwrap_err(), down());
     assert_eq!(f.calls(), 1);
 }
@@ -504,7 +535,7 @@ fn a_key_captured_from_the_target_counts_as_given() {
         .input(ArgSpec::new("key").binding())
         .resend_safe_with_key("key");
     let f = Fixture::new();
-    let kernel = f.kernel(f.sink(UriTemplate::parse("urn:orders/{key}").unwrap(), 2, contract));
+    let kernel = f.kernel(f.action(UriTemplate::parse("urn:orders/{key}").unwrap(), 2, contract));
     let req = Request::new(Verb::Sink, Iri::parse("urn:orders/order-7").unwrap());
     assert!(block_on(kernel.issue(req, &Capability::root())).is_ok());
     assert_eq!(f.calls(), 3);
@@ -576,7 +607,7 @@ fn a_failure_retry_does_not_retry_comes_back_unchanged() {
     }
     // A Sink that declares no resend safety: sent once, its error unwrapped.
     let f = Fixture::new();
-    let kernel = f.kernel(f.sink(Exact::new("urn:dep"), u32::MAX, ActionSpec::new(Verb::Sink)));
+    let kernel = f.kernel(f.action(Exact::new("urn:dep"), u32::MAX, ActionSpec::new(Verb::Sink)));
     assert_eq!(sink(&kernel, None).unwrap_err(), down());
     assert_eq!(f.calls(), 1);
 }

@@ -1,13 +1,14 @@
 [package]
 name = "ikigai-throttle"
-description = "Reliability interception overlays for ikigai: RateLimit (per-prefix rate), Retry (re-issue idempotent or declared-resend-safe failures by their failure class, from the run's shared budget), CircuitBreaker (trip open on a failing dependency), Failover (try [primary, backup, ...] on a transient or retry-after failure), Timeout (bound an invocation, transient on elapse), Throttle (cap concurrency, park the excess); logging & load-balancing later."
+description = "Reliability interception overlays for ikigai: RateLimit (per-prefix rate), Retry (re-issue failures by action resend safety and failure class, from the run's shared budget), CircuitBreaker (trip open on a failing dependency), Failover (try [primary, backup, ...] on a transient or retry-after failure), Timeout (bound an invocation, transient on elapse), Throttle (cap concurrency, park the excess); logging & load-balancing later."
 # 0.4.0: the public API now uses core 0.3 types (scoped content store, ledger #2965).
 # 0.6.2: Timeout honors an earlier run deadline (ledger #4006): both invocation faces schedule
 # the earlier of the overlay's budget and the run's deadline, and report that limit.
 # 0.7.1: a give-up behind an open circuit names the failure beneath it (ledger #4505).
 # 0.8.0: `with_clock` takes core's MonotonicClock and none is installed implicitly
 # (ledger #4302), a public API change.
-version = "0.8.0"
+# 0.8.1: Retry and Failover honor unsafe and keyed actions (ledger #4209).
+version = "0.8.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]
@@ -49,6 +50,7 @@ repository = "https://github.com/ikigai-rs/ikigai-throttle"
 # 0.8.0 measures every window, cooldown and Retry's overall limit on one the host
 # injects (ledger #4302). Checked against the published 0.5.0 crate, whose
 # `src/monotonic.rs` is identical to 0.5.2's, so the floor does not move.
+# 0.5.0 already provides Description::may_resend and Resend::Unsafe (ledger #4209).
 ikigai-core = "0.5.0"
 # Retry's RetryEndpoint implements the async Endpoint trait directly.
 async-trait = "0.1"

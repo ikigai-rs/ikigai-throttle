@@ -123,7 +123,7 @@ fn half_open_admits_only_one_in_flight_probe_on_either_face() {
         let final_call = f.next();
         let mut probe = Box::pin(read(&f.kernel, body));
         assert!(probe.as_mut().now_or_never().is_none());
-        let mut other = Box::pin(read(&f.kernel, body));
+        let mut other = std::pin::pin!(read(&f.kernel, body));
         let refused = other.as_mut().now_or_never();
         assert!(
             matches!(refused, Some(Err(Error::RetryAfter { .. }))),

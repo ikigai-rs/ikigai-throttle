@@ -68,9 +68,37 @@ fn keyed_sink_fails_over_when_the_call_carries_the_key() {
 }
 
 #[test]
-fn failover_obeys_sink_contract_key_and_failure_class_on_both_faces() {
+fn failover_obeys_action_contract_key_and_failure_class_on_both_faces() {
     for body in [false, true] {
         for (action, key, error, advances) in [
+            (
+                ActionSpec::new(Verb::Delete).resend_unsafe(),
+                None,
+                Error::Unavailable("lost answer".into()),
+                false,
+            ),
+            (
+                ActionSpec::new(Verb::Delete),
+                None,
+                Error::Unavailable("down".into()),
+                true,
+            ),
+            (
+                ActionSpec::new(Verb::Delete)
+                    .input(ArgSpec::new("key").optional())
+                    .resend_safe_with_key("key"),
+                None,
+                Error::Unavailable("down".into()),
+                false,
+            ),
+            (
+                ActionSpec::new(Verb::Delete)
+                    .input(ArgSpec::new("key").optional())
+                    .resend_safe_with_key("key"),
+                Some("order-7"),
+                Error::Unavailable("down".into()),
+                true,
+            ),
             (
                 ActionSpec::new(Verb::Sink).resend_safe(),
                 None,
@@ -115,6 +143,7 @@ fn failover_obeys_sink_contract_key_and_failure_class_on_both_faces() {
                 true,
             ),
         ] {
+            let verb = action.verb;
             let primary_calls = Arc::new(AtomicUsize::new(0));
             let backup_calls = Arc::new(AtomicUsize::new(0));
             let primary = EndpointSpace::new().bind(
@@ -137,7 +166,7 @@ fn failover_obeys_sink_contract_key_and_failure_class_on_both_faces() {
                 Arc::new(primary),
                 Arc::new(backup),
             ])));
-            let mut request = Request::new(Verb::Sink, Iri::parse("urn:dep").unwrap());
+            let mut request = Request::new(verb, Iri::parse("urn:dep").unwrap());
             if let Some(key) = key {
                 request = request.with_arg("key", ArgRef::Inline(key.as_bytes().to_vec()));
             }
@@ -147,9 +176,9 @@ fn failover_obeys_sink_contract_key_and_failure_class_on_both_faces() {
                 block_on(kernel.issue(request, &Capability::root())).map(|_| ())
             };
             assert_eq!(
-                result.is_ok(),
-                advances,
-                "body={body}, key={key:?}, error={error:?}"
+                result,
+                if advances { Ok(()) } else { Err(error.clone()) },
+                "verb={verb:?}, body={body}, key={key:?}, error={error:?}"
             );
             assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
             assert_eq!(backup_calls.load(Ordering::SeqCst), usize::from(advances));
@@ -158,35 +187,45 @@ fn failover_obeys_sink_contract_key_and_failure_class_on_both_faces() {
 }
 
 #[test]
-fn failover_checks_the_failed_candidates_binding() {
+fn failover_preserves_the_failed_candidates_key_binding() {
     use ikigai_core::UriTemplate;
-    let action = ActionSpec::new(Verb::Sink)
-        .input(ArgSpec::new("key").binding())
-        .resend_safe_with_key("key");
-    let primary_calls = Arc::new(AtomicUsize::new(0));
-    let backup_calls = Arc::new(AtomicUsize::new(0));
-    let primary = EndpointSpace::new().bind(
-        UriTemplate::parse("urn:orders/{key}").unwrap(),
-        Target {
-            calls: primary_calls.clone(),
-            action: action.clone(),
-            error: Some(Error::Unavailable("down".into())),
-        },
-    );
-    let backup = EndpointSpace::new().bind(
-        UriTemplate::parse("urn:orders/{other}").unwrap(),
-        Target {
-            calls: backup_calls.clone(),
-            action,
-            error: None,
-        },
-    );
-    let kernel = Kernel::new(Arc::new(Failover::new(vec![
-        Arc::new(primary),
-        Arc::new(backup),
-    ])));
-    let request = Request::new(Verb::Sink, Iri::parse("urn:orders/order-7").unwrap());
-    assert!(block_on(kernel.issue(request, &Capability::root())).is_ok());
-    assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(backup_calls.load(Ordering::SeqCst), 1);
+    for (template, advances) in [
+        ("urn:orders/{key}/{other}", true),
+        ("urn:orders/{other}/{key}", false),
+        ("urn:orders/{other}/{id}", false),
+    ] {
+        let action = ActionSpec::new(Verb::Sink)
+            .input(ArgSpec::new("key").binding())
+            .resend_safe_with_key("key");
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let backup_calls = Arc::new(AtomicUsize::new(0));
+        let primary = EndpointSpace::new().bind(
+            UriTemplate::parse("urn:orders/{key}/{other}").unwrap(),
+            Target {
+                calls: primary_calls.clone(),
+                action: action.clone(),
+                error: Some(Error::Unavailable("down".into())),
+            },
+        );
+        let backup = EndpointSpace::new().bind(
+            UriTemplate::parse(template).unwrap(),
+            Target {
+                calls: backup_calls.clone(),
+                action,
+                error: None,
+            },
+        );
+        let kernel = Kernel::new(Arc::new(Failover::new(vec![
+            Arc::new(primary),
+            Arc::new(backup),
+        ])));
+        let request = Request::new(Verb::Sink, Iri::parse("urn:orders/order-7/item-8").unwrap());
+        assert_eq!(
+            block_on(kernel.issue(request, &Capability::root())).is_ok(),
+            advances,
+            "{template}"
+        );
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_calls.load(Ordering::SeqCst), usize::from(advances));
+    }
 }

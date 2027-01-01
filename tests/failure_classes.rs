@@ -1,5 +1,5 @@
 //! **The overlays decide from the failure's CLASS** (ledger #1546, #200, #972), from core's
-//! `Error::class()` plus `Verb::is_idempotent()`, and spend from the run's shared retry pool
+//! `Error::class()` plus `Description::may_resend()`, and spend from the run's shared retry pool
 //! when the host configured one.
 //!
 //! Every test here fails on the 0.1.x line, which read `Error::is_transient` alone, kept a

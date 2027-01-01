@@ -11,13 +11,12 @@
 //! - [`RateLimit`] — reject resolutions over a per-URI-prefix rate (external
 //!   politeness: a published rate you must not exceed).
 //! - [`Retry`] — re-issue on a *transient* failure, or after a *retry-after* delay
-//!   that fits the run, up to N times, for an *idempotent* verb, or a `Sink` whose
-//!   contract declares a resend safe (a `Sink` is never blindly re-sent).
+//!   that fits the run, up to N times when the action allows a resend.
 //! - [`CircuitBreaker`] — trip open after consecutive transient failures and fail
 //!   fast (retry-after the cooldown left) for a cooldown, then half-open and probe to
 //!   recover.
 //! - [`Failover`] — try `[primary, backup, …]`, advancing on a transient or
-//!   retry-after failure of an idempotent verb.
+//!   retry-after failure when the action allows a resend.
 //! - [`Timeout`] — bound an invocation; on elapse, drop the work and return a
 //!   transient timeout.
 //! - [`Throttle`] — cap *concurrency* per prefix and **park** the excess until a
@@ -81,15 +80,13 @@
 //! A buffer or a body that can be read again is complete when it is handed over, and
 //! each governor treats it as it treats a bytes answer.
 //!
-//! The reliability overlays read the request **verb**
-//! (idempotence or a declared-safe Sink governs whether a re-issue is *safe*) and the failure's [**class**](ikigai_core::Error::class) (whether it is
-//! *worth* repeating, and when). They decide from core's
-//! [`FailureClass`], never from a table of their own (ledger
-//! #1546, #200):
+//! [`Description::may_resend`] determines whether a repeat is safe for Retry
+//! and Failover. The failure's [class](ikigai_core::Error::class) determines
+//! whether a repeat may succeed and when to try again.
 //!
 //! | class received | [`Retry`] | [`Failover`] | [`CircuitBreaker`] |
 //! | --- | --- | --- | --- |
-//! | transient | re-issue, idempotent verbs and declared-safe Sinks only | advance to the next target | counts toward tripping |
+//! | transient | re-issue if safe | advance if safe | counts toward tripping |
 //! | retry-after | wait the delay and re-issue, only when it fits | advance (another target is not limited) | not counted |
 //! | over-budget, denied, refused, permanent, unknown | returned unchanged | returned unchanged | not counted |
 //!
@@ -157,9 +154,9 @@ mod timeout;
 pub use timeout::Timeout;
 
 use ikigai_core::{
-    ActionSpec, ArgRef, Bindings, Body, Description, Endpoint, Error, FailureClass, Forward,
-    InputSource, Invocation, Iri, MonotonicClock, MonotonicInstant, Representation, Request,
-    Resolution, Resolved, Scope, Space, SpaceEntry, Topology, Verb,
+    ArgRef, Bindings, Body, Description, Endpoint, Error, FailureClass, Forward, InputSource,
+    Invocation, Iri, MonotonicClock, MonotonicInstant, Representation, Request, Resolution,
+    Resolved, Scope, Space, SpaceEntry, Topology, Verb,
 };
 use std::sync::Arc;
 
@@ -572,10 +569,8 @@ impl Endpoint for RateLimited {
 }
 
 /// A [`Space`] overlay that **re-issues** a failed invocation when the failure's
-/// [class](Error::class) says a repeat may succeed, for an
-/// [idempotent](Verb::is_idempotent) verb, or a `Sink` whose contract says a resend is
-/// safe: a `Sink` is never blindly re-sent, since a re-send could double-write (see
-/// **Resend safety** below). Nygard's stability
+/// [class](Error::class) says a repeat may succeed and the action allows a
+/// resend (see **Resend safety** below). Nygard's stability
 /// family; sibling of [`RateLimit`], [`CircuitBreaker`] and [`Failover`].
 ///
 /// What it does with each [`FailureClass`] it RECEIVES:
@@ -606,13 +601,12 @@ impl Endpoint for RateLimited {
 /// to spread callers across the window instead of synchronizing their retries.
 /// A RetryAfter delay is a minimum and is never shortened by jitter or the cap.
 ///
-/// **Resend safety** (ledger #3381) comes from the wrapped endpoint's contract: the
-/// Sink action's [`ActionSpec::resend`]. A Sink declared
-/// [`resend_safe`](ActionSpec::resend_safe) is re-sent like an idempotent verb; one
-/// declared [`resend_safe_with_key`](ActionSpec::resend_safe_with_key) is re-sent only
-/// when the call gives that declared input a non-blank value, inline or, for a binding
-/// input, captured from the target. A Sink that declares nothing, or arrives without
-/// its key, is returned on the first failure, whatever argument a caller adds.
+/// **Resend safety** comes from [`Description::may_resend`]. By default,
+/// Source, Exists, Meta and Delete allow a resend. Sink requires an explicit
+/// declaration. [`resend_unsafe`](ikigai_core::ActionSpec::resend_unsafe) prevents
+/// a repeat even for a Delete, such as taking the next item from a queue.
+/// A [keyed action](ikigai_core::ActionSpec::resend_safe_with_key) requires a
+/// non-blank value for its declared input, inline or captured from the target.
 ///
 /// **The final failure is typed** (ledger #3385): when Retry gives up on a failure it
 /// would repeat, because its attempts, the run's pool or its overall limit ran out, it
@@ -810,46 +804,54 @@ fn repeat(error: &Error) -> Repeat {
     }
 }
 
-/// Whether sending this call again cannot act twice: always for an
-/// [idempotent](Verb::is_idempotent) verb; for a `Sink`, only when the action's contract
-/// declares a [`Resend`](ikigai_core::Resend) (ledger #3381) and, under a key, the call
-/// gives that key a non-blank value. A Sink that declares nothing, names a key it does
-/// not declare as an input, or arrives without its key may already have run, so it is
-/// never sent again.
-fn resend_safe(endpoint: &dyn Endpoint, inv: &Invocation<'_>) -> bool {
+/// Ask the failed action before spending a retry. Retry reuses the invocation,
+/// but a failover candidate can capture a different key from the same target.
+fn resend_safe(endpoint: &dyn Endpoint, inv: &Invocation<'_>, next: Option<&Candidate>) -> bool {
     let verb = inv.request.verb;
-    if verb.is_idempotent() {
-        return true;
-    }
     let description = endpoint.describe();
-    let safe = description
-        .actions
-        .iter()
-        .find(|action| action.verb == verb)
-        .is_some_and(|action| action.resend_is_safe(|name| key_given(action, name, inv)));
+    let safe = description.may_resend(verb, |name| {
+        let Some(key) = key_value(&description, name, inv) else {
+            return false;
+        };
+        let Some(next) = next else {
+            return true;
+        };
+        let backup = next.endpoint.describe();
+        let backup_key = backup
+            .actions
+            .iter()
+            .find(|action| action.verb == verb)
+            .and_then(|action| action.resend.as_ref())
+            .and_then(|resend| resend.key());
+        backup_key.is_some_and(|name| {
+            key_value(&backup, name, &inv.with_bindings(&next.bindings)) == Some(key)
+        })
+    });
     if !safe {
         inv.trace_note(
             "retry_skipped",
-            "a Sink is sent again only when its contract declares resend safety and the call carries its key",
+            "The action does not allow a resend or the same non-blank key cannot be verified.",
         );
     }
     safe
 }
 
-/// Whether the call gives the declared input `name` a non-blank value, read from where
-/// the contract says it comes: the grammar's capture for a binding, an inline argument
-/// otherwise. A value held only by reference or content id is not read here, so it does
-/// not count: a resend is allowed only on what can be seen to be the same key.
-fn key_given(action: &ActionSpec, name: &str, inv: &Invocation<'_>) -> bool {
-    let value = match action.inputs.iter().find(|input| input.name == name) {
-        Some(input) if input.source == InputSource::Binding => inv.bindings.get(name),
-        Some(_) => match inv.request.args.get(name) {
+/// Read only a declared input whose value is visible on this invocation.
+/// Preserve the exact value for comparison, including any surrounding spaces.
+fn key_value<'a>(description: &Description, name: &str, inv: &Invocation<'a>) -> Option<&'a str> {
+    let action = description
+        .actions
+        .iter()
+        .find(|action| action.verb == inv.request.verb)?;
+    let input = action.inputs.iter().find(|input| input.name == name)?;
+    let value = match input.source {
+        InputSource::Binding => inv.bindings.get(name),
+        _ => match inv.request.args.get(name) {
             Some(ArgRef::Inline(bytes)) => std::str::from_utf8(bytes).ok(),
             _ => None,
         },
-        None => None,
     };
-    value.is_some_and(|value| !value.trim().is_empty())
+    value.filter(|value| !value.trim().is_empty())
 }
 
 /// A re-issue must be able to reopen every attached input, even if the failed
@@ -986,7 +988,7 @@ impl RetryEndpoint {
                 Repeat::After(delay) if self.fits(delay, inv) => delay,
                 Repeat::After(_) | Repeat::Never => return Err(error),
             };
-            if !resend_safe(&*self.inner, inv) || !attachments_allow_reissue(inv) {
+            if !resend_safe(&*self.inner, inv, None) || !attachments_allow_reissue(inv) {
                 return Err(error);
             }
             // A bound stopped a repeatable failure. Wrapped once something was re-issued
@@ -1438,9 +1440,9 @@ impl Endpoint for BreakerEndpoint {
 /// `[primary, backup, …]`. It resolves the request against each, then on invoke
 /// tries them in order — advancing to the next only while the failure's
 /// [class](Error::class) is **transient** or **retry-after** (this target is down, or
-/// limited; another one is neither) **and** the call is safe to resend: its verb is
-/// [idempotent](Verb::is_idempotent), or its `Sink` contract declares resend safety
-/// and the call supplies any required key. Every other class stops immediately: a backup
+/// limited) **and** [`Description::may_resend`] permits a repeat of the failed
+/// action. For a keyed action, the next candidate must receive the same key
+/// value under its own contract. Every other class stops immediately. A backup
 /// would answer an over-budget, denied, refused, permanent or unknown failure the same
 /// (an over-budget input costs the same anywhere, ledger #972). The DR ladder's core;
 /// wrap a primary in a [`CircuitBreaker`] and its trip-open becomes the *fast* trigger
@@ -1712,7 +1714,6 @@ impl FailoverEndpoint {
     /// failure BEFORE the body is handed over: a body the answering candidate started is
     /// that candidate's, and a failure part-way through ends it for its reader.
     async fn walk<F: Face>(&self, inv: &Invocation<'_>) -> Result<F, Error> {
-        let last = self.candidates.len().saturating_sub(1);
         let mut latest = None;
         for (i, candidate) in self.candidates.iter().enumerate() {
             // Reborrow this invocation onto THIS candidate's captures. Two
@@ -1730,13 +1731,16 @@ impl FailoverEndpoint {
             //   `Invocation::detached` would compile here and would sever the
             //   endpoint from the kernel, dropping the recording on the floor.
             let attempt = inv.with_bindings(&candidate.bindings);
+            let next = self.candidates.get(i + 1);
             match F::call(&*candidate.endpoint, &attempt).await {
                 Ok(representation) => {
                     self.ended(candidate, true);
                     return Ok(representation);
                 }
                 Err(e)
-                    if i < last && advances(&e) && resend_safe(&*candidate.endpoint, &attempt) =>
+                    if next.is_some()
+                        && advances(&e)
+                        && resend_safe(&*candidate.endpoint, &attempt, next) =>
                 {
                     // This target is down or limited: try the next, if the run can
                     // afford another issue.
@@ -2535,7 +2539,7 @@ mod tests {
             "backup served the failover"
         );
 
-        // (b) A Sink never fails over — that could double-apply the write.
+        // (b) An undeclared Sink never fails over — that could double-apply the write.
         primary.store(0, Ordering::SeqCst);
         backup.store(0, Ordering::SeqCst);
         let kernel = Kernel::new(Arc::new(Failover::new(vec![
